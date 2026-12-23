@@ -134,11 +134,44 @@ class SceneScorer:
         return {"depth": self.depth_map(image, edge), "faces": self.faces(image), "size": image.size}
 
 
+# Without a visible face a person gets this share of the facing points. A profile that
+# happens to be detected must not count for less than a face that is not seen at all.
+FACE_UNSEEN = .3
+# A guest kept in the last live frame stays down to this many points below the threshold.
+KEPT_MARGIN = 8
+# People stand on one floor, so whoever's feet are higher in the picture is farther away.
+HORIZON = .5
+FEET_CUT = .985
+
+
+def nearness(person):
+    return max(0., min(float(person["box"][3]), 1.) - HORIZON)
+
+
+def body_width(person):
+    """Median visible width; unlike the box it ignores a raised arm."""
+    rows = person["mask"].sum(axis=1)
+    return float(np.median(rows[rows > 0])) if rows.any() else 0.
+
+
+def is_behind(outsider, target, slack=1.):
+    """True only when the outsider is certainly farther away, so it cannot cover the target."""
+    if min(outsider["box"][3], target["box"][3]) >= FEET_CUT:
+        return body_width(outsider) < body_width(target) * .7 * slack
+    return nearness(outsider) < nearness(target) * .85 * slack
+
+
+def on_person(mask, box, image_size):
+    """Whether the face centre lies on this silhouette, allowing for the slight lag of the face model."""
+    row = int((box[1] + box[3]) / 2 / image_size[1] * mask.shape[0]); column = int((box[0] + box[2]) / 2 / image_size[0] * mask.shape[1])
+    return bool(mask[max(0, row - 2):row + 3, max(0, column - 2):column + 3].any())
+
+
 def score_people(people, scene, image_size):
     """Score 0-100 per person: 50% closeness to the nearest person, 30% facing the camera, 20% height."""
     w, h = image_size
     view_w, view_h = min(w, h * 16 / 9), min(h, w * 9 / 16); ox, oy = (w - view_w) / 2, (h - view_h) / 2
-    faces = [((f["box"] - [ox, oy, ox, oy]) / [view_w, view_h, view_w, view_h], f["facing"]) for f in scene["faces"]]
+    faces = [((f["box"] - [ox, oy, ox, oy]) / [view_w, view_h, view_w, view_h], f["facing"], f["box"]) for f in scene["faces"]]
     depth = scene["depth"]
     for person in people:
         grid = person["mask"]
@@ -146,7 +179,7 @@ def score_people(people, scene, image_size):
         core = np.asarray(Image.fromarray(grid.astype(np.uint8) * 255).filter(ImageFilter.MinFilter(3))) > 0
         person["depth"] = float(np.median(resized[core if core.sum() >= 12 else grid]))
         x1, y1, x2, y2 = person["box"]; top = y1 + .45 * (y2 - y1)
-        mine = [(facing, box[3] - box[1]) for box, facing in faces if x1 <= (box[0] + box[2]) / 2 <= x2 and y1 - .02 <= (box[1] + box[3]) / 2 <= top]
+        mine = [(facing, box[3] - box[1]) for box, facing, source in faces if on_person(grid, source, image_size) and x1 <= (box[0] + box[2]) / 2 <= x2 and y1 - .02 <= (box[1] + box[3]) / 2 <= top]
         person["facing"], person["head"] = max(mine, default=(None, None))
     if not people: return people
     nearest = max(max(p["depth"] for p in people), 1e-6); tallest = max(max(p["box"][3] - p["box"][1] for p in people), 1e-6)
@@ -156,8 +189,10 @@ def score_people(people, scene, image_size):
         # size, which shrinks in proportion to real distance.
         close = float(np.clip((person["depth"] / nearest - .45) / .35, 0, 1))
         if person["head"]: close = (close + float(np.clip((person["head"] / biggest_head - .55) / .30, 0, 1))) / 2
-        facing = .3 if person["facing"] is None else person["facing"]
-        size = float(np.clip(((person["box"][3] - person["box"][1]) / tallest - .45) / .40, 0, 1))
+        facing = max(FACE_UNSEEN, person["facing"] or 0.)
+        # Height tells distant people apart. A child, or a friend whose legs are hidden
+        # by the front row, is short but just as close and keeps the points.
+        size = max(close, float(np.clip(((person["box"][3] - person["box"][1]) / tallest - .45) / .40, 0, 1)))
         person["subjectScore"] = round(100 * (.5 * close + .3 * facing + .2 * size))
     return people
 
@@ -169,7 +204,7 @@ class SubjectSelector:
         self.reset()
 
     def reset(self):
-        self.policy = None; self.tracks = {}; self.next_id = 1; self.selected = []
+        self.policy = None; self.tracks = {}; self.guests = []; self.next_id = 1; self.selected = []
         self.lock_id = None; self.stable_since = None; self.last_at = 0; self.last_source = None
         self.lost = False; self.lock_density = {}
         self.state = {"ready": False, "reason": "select", "count": 0, "locked": False}
@@ -263,6 +298,9 @@ class SubjectSelector:
             values = np.array(support); values[excluded] = 0; support = Image.fromarray(values)
         return support
 
+    def was_guest(self, person):
+        return any(self.cost(guest, person) < .67 for guest in self.guests)
+
     def evaluate_score(self, image, native, source):
         now = self.clock()
         if native and (not self.lock_id or now - self.last_at > 15):
@@ -275,7 +313,9 @@ class SubjectSelector:
             # The best-scoring person is always a guest, so a strict threshold
             # can narrow the group but never empty the photo.
             best = max(people, key=lambda p: p["subjectScore"])
-            kept = [p for p in people if p is best or p["subjectScore"] >= threshold]
+            # Scores move a little between frames and between the live view and the photo.
+            # Without a margin a guest near the threshold would vanish from the photo.
+            kept = [p for p in people if p is best or p["subjectScore"] >= threshold or (p["subjectScore"] >= threshold - KEPT_MARGIN and self.was_guest(p))]
             dropped = [p for p in people if all(p is not k for k in kept)]
         scores = sorted((p["subjectScore"] for p in people if "subjectScore" in p), reverse=True)[:24]
         if not native:
@@ -285,6 +325,7 @@ class SubjectSelector:
             if reason or (self.last_at and now - self.last_at > .5): self.stable_since = None
             if reason is None and self.stable_since is None: self.stable_since = now
             ready = reason is None and (now - self.stable_since) * 1000 >= self.policy["stableMs"]
+            if kept: self.guests = kept
             self.last_at = now; self.last_source = source
             self.state = {"ready": ready, "reason": reason or ("ready" if ready else "stabilizing"), "count": len(kept), "locked": bool(self.lock_id), "lockId": self.lock_id, "mode": "score"}
         # A native still is never blocked by scoring: with nobody found the
@@ -329,9 +370,12 @@ class SubjectSelector:
             if self.lock_id and current:
                 density = current["area"] / max(1e-6, np.prod(current["box"][2:] - current["box"][:2]))
                 if density < self.lock_density.get(identity, density) * .65: reason = "occluded"
+        # The full photo measures slightly differently from the live view that was just accepted.
+        slack = 1.08 if native else 1.
         for target in targets:
             grown = np.asarray(Image.fromarray(target["mask"].astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(5))) > 0
-            if any(np.any(grown & outsider["mask"]) for outsider in outsiders): reason = "occluded"
+            # Someone passing behind is cut out below; only a person who may cover the target blocks.
+            if any(np.any(grown & outsider["mask"]) and not is_behind(outsider, target, slack) for outsider in outsiders): reason = "occluded"
         if not native:
             # Missing/unsafe observations cannot advance the baseline or reassign
             # locked IDs. After a long gap require explicit group reselection.
@@ -354,7 +398,8 @@ class SubjectSelector:
             union = np.logical_or.reduce([p["mask"] for p in targets])
             support = Image.fromarray(union.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(.6))
             if outsiders:
-                excluded = np.logical_or.reduce([p["mask"] for p in outsiders])
+                # Where both masks overlap the pixel belongs to the target, who stands in front.
+                excluded = np.logical_or.reduce([p["mask"] for p in outsiders]) & ~union
                 values = np.array(support); values[excluded] = 0; support = Image.fromarray(values)
         metadata = {**self.state, "verifiedNative": native, "count": len(targets)}
         return support, metadata

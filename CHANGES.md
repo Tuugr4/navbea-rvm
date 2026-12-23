@@ -30,7 +30,13 @@ upstream model:
   the pipeline reset instead of failing as busy;
 - a development Camera Service stand-in, an end-to-end guest-flow check
   (`npm run flow:check`) and the documented integration contract in
-  `docs/INTEGRATION.md`.
+  `docs/INTEGRATION.md`;
+- fairer guest scores: children and friends whose legs are hidden are not
+  penalized for height, a turned head is not worse than an unseen face, and a
+  face only counts for the person it is on;
+- guests kept in the live view stay in the photo when their score moves
+  slightly, and people clearly behind a selected group are cut out instead of
+  blocking the photo as an occlusion.
 
 The upstream model architecture, training code and official weights are not
 represented as original Navbea work. Their authors and source are identified in
