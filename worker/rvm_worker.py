@@ -476,6 +476,7 @@ class OnnxRvmEngine:
         self.foreground_jpeg = encoded.getvalue()
         if self.last_still is not None: self.last_still["totalMs"] = round((time.perf_counter() - started) * 1000)
         height, width = alpha.shape
+        self.still_rgb = rgb
         return alpha.tobytes(), width, height
 
     def process(self, payload: bytes, native: bool = False) -> tuple[bytes, int, int]:
@@ -490,6 +491,7 @@ class OnnxRvmEngine:
         src *= 1.0 / 255.0
         image.close()
         self.foreground_jpeg = None
+        self.still_rgb = None
         self.last_still = None
         if native:
             started = time.perf_counter()
@@ -558,6 +560,19 @@ class FixtureEngine:
         return bytes([255]) * (width * height), width, height
 
 
+def photo_quality(engine, mask, width: int, height: int) -> dict | None:
+    """Sharpness of the kept guests; a failed measurement never costs the photo."""
+    rgb = getattr(engine, "still_rgb", None)
+    if rgb is None: return None
+    engine.still_rgb = None
+    try:
+        from photo_quality import measure
+        return measure(engine.np, engine.Image, rgb, engine.np.frombuffer(mask, dtype=engine.np.uint8).reshape(height, width))
+    except Exception as error:
+        print(json.dumps({"event": "photo-quality-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
+        return None
+
+
 def serve(engine, input_stream=None, output_stream=None, selector=None) -> int:
     input_stream = input_stream or sys.stdin.buffer
     output_stream = output_stream or sys.stdout.buffer
@@ -618,6 +633,8 @@ def serve(engine, input_stream=None, output_stream=None, selector=None) -> int:
         if metadata is not None:
             if support is not None:
                 mask = selector.filter_alpha(mask, width, height, support, selector.blocked)
+            quality = photo_quality(engine, mask, width, height)
+            if quality: metadata = {**metadata, "photo": quality}
             meta = json.dumps(metadata, separators=(",", ":")).encode()
             write_frame(output_stream, frame, (struct.pack(">II", len(meta), len(mask)), meta, mask, foreground or b""), width, height, 6)
         elif native_still and frame["flags"] & 2 and foreground:
