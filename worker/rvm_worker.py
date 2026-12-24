@@ -471,6 +471,12 @@ class OnnxRvmEngine:
             foreground = rgb
             print(json.dumps({"event": "still-foreground-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
             if self.last_still is not None: self.last_still["foreground"] = f"camera ({str(error)[:120]})"
+        try:
+            from photo_noise import clean
+            foreground, noise = clean(self.np, foreground, alpha, max(1, (os.cpu_count() or 4) // 2))
+            if self.last_still is not None: self.last_still.update(noise)
+        except Exception as error:
+            print(json.dumps({"event": "photo-noise-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
         encoded = io.BytesIO()
         self.Image.fromarray(foreground).save(encoded, "JPEG", quality=97, subsampling=0)
         self.foreground_jpeg = encoded.getvalue()
