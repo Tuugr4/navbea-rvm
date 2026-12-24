@@ -5,24 +5,34 @@ returned untouched; a grainy one keeps every edge that rises above its grain.
 """
 from concurrent.futures import ThreadPoolExecutor
 
+from PIL import Image
+
 PRINT_EDGE = 1800
 VISIBLE = 1.4      # grain in levels, at print size, below which nobody sees it
 STRENGTH = 0.85    # part of the grain removed; a trace keeps skin natural
-TILE = 512
+TILE = 384
+SHRINK = 3
+CHROMA_RADIUS = 2  # on the shrunk planes, about 7 photo pixels
 
 
-def box(np, image, radius: int):
-    """Mean over a square window; float64 sums keep small variances exact."""
-    size = 2 * radius + 1
+def window(np, plane, radius: int):
+    """Mean over a small square window; direct sums, because running sums lose float32 precision."""
     for axis in (0, 1):
-        pad = [(0, 0)] * image.ndim
-        pad[axis] = (radius + 1, radius)
-        total = np.cumsum(np.pad(image, pad, mode="edge"), axis=axis, dtype=np.float64)
-        upper = [slice(None)] * image.ndim
-        lower = [slice(None)] * image.ndim
-        upper[axis], lower[axis] = slice(size, None), slice(None, -size)
-        image = ((total[tuple(upper)] - total[tuple(lower)]) / size).astype(np.float32)
-    return image
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (radius, radius)
+        wide = np.pad(plane, pad, mode="edge")
+        length = plane.shape[axis]
+        at = lambda shift: wide[shift:shift + length] if axis == 0 else wide[:, shift:shift + length]
+        total = at(0) + at(1)
+        for shift in range(2, 2 * radius + 1):
+            total += at(shift)
+        total *= 1 / (2 * radius + 1)
+        plane = total
+    return plane
+
+
+def mean3(np, plane): return window(np, plane, 1)
+def mean5(np, plane): return window(np, plane, 2)
 
 
 def grain(np, plane, inside) -> float:
@@ -56,8 +66,9 @@ def clean(np, rgb, alpha, threads: int = 4):
         return rgb, report
     output = rgb.copy()
     # Camera JPEGs smear grain over neighbouring pixels, so windows are a bit wider.
-    luma_radius, chroma_radius = 2, 6
-    margin = 2 * chroma_radius + 2
+    # Colour grain is coarse, so its fit is measured on SHRINK times smaller planes.
+    margin = 2 * (2 * CHROMA_RADIUS + 1) * SHRINK // 2 + SHRINK
+    margin += -margin % SHRINK
 
     def tile(corner):
         y, x = corner
@@ -68,25 +79,35 @@ def clean(np, rgb, alpha, threads: int = 4):
         ya, xa, yb, xb = max(0, y - margin), max(0, x - margin), min(height, y1 + margin), min(width, x1 + margin)
         part = rgb[ya:yb, xa:xb].astype(np.float32)
         luma = luma_of(part)
-        mean = box(np, luma, luma_radius)
-        variance = box(np, luma * luma, luma_radius) - mean * mean
+        mean = mean5(np, luma)
+        variance = mean5(np, (luma - mean) ** 2)
         keep = np.clip(1 - 1.6 * sigma * sigma / np.maximum(variance, 1e-3), 0, 1)
-        smooth = box(np, keep, luma_radius) * luma + box(np, mean * (1 - keep), luma_radius)
-        # Colour grain is coarser and never carries detail that brightness lacks.
-        chroma = part - luma[..., None]
-        wide = box(np, luma, chroma_radius)
-        spread = box(np, luma * luma, chroma_radius) - wide * wide + 4 * sigma * sigma
-        average = box(np, chroma, chroma_radius)
-        slope = (box(np, chroma * luma[..., None], chroma_radius) - average * wide[..., None]) / spread[..., None]
-        guided = box(np, slope, chroma_radius) * smooth[..., None] + box(np, average - slope * wide[..., None], chroma_radius)
+        smooth = mean5(np, keep) * luma + mean5(np, mean * (1 - keep))
+        # Colour never carries detail that brightness lacks: predict it from the brightness around it.
+        size = (xb - xa, yb - ya)
+        shrink = lambda plane: np.asarray(Image.fromarray(plane).reduce(SHRINK))
+        grow = lambda plane: np.asarray(Image.fromarray(plane).resize(size, Image.Resampling.BILINEAR, box=(0, 0, size[0] / SHRINK, size[1] / SHRINK)))
+        local = lambda plane: mean5(np, plane)
+        wide = shrink(luma)
+        level = local(wide)
+        spread = local(shrink(luma * luma)) - level * level + 4 * sigma * sigma
+        guided, difference, largest = [], [], None
+        for channel in (0, 2):
+            chroma = part[..., channel] - luma
+            average = local(shrink(chroma))
+            slope = (local(shrink(chroma * luma)) - average * level) / spread
+            guess = grow(local(slope)) * smooth + grow(local(average - slope * level))
+            guided.append(guess); difference.append(chroma - guess)
+        # Green follows from the other two, because the brightness weights add up to one.
+        largest = np.maximum(np.maximum(np.abs(difference[0]), np.abs(difference[1])), np.abs(difference[0] * (.299 / .587) + difference[1] * (.114 / .587)))
         # Real colour edges differ from the guided guess by more than grain does.
-        difference = chroma - guided
-        real = box(np, np.abs(difference).max(axis=2), 1)[..., None]
-        blend = np.clip((real - 1.5 * sigma) / (2 * sigma), 0, 1)
-        result = smooth[..., None] + guided + difference * blend
-        result = part + (result - part) * STRENGTH
+        blend = np.clip((mean3(np, largest) - 1.5 * sigma) / (2 * sigma), 0, 1)
+        red, blue = (guess + off * blend for guess, off in zip(guided, difference))
         inner = (slice(y - ya, y1 - ya), slice(x - xa, x1 - xa))
-        output[y:y1, x:x1] = np.where(cover[..., None] > 0, np.clip(result[inner] + .5, 0, 255).astype(np.uint8), rgb[y:y1, x:x1])
+        result = np.stack([red, -(red * .299 + blue * .114) / .587, blue], axis=2)[inner] + smooth[inner][..., None]
+        source = part[inner]
+        result = source + (result - source) * STRENGTH
+        output[y:y1, x:x1] = np.where(cover[..., None] > 0, np.clip(result + .5, 0, 255).astype(np.uint8), rgb[y:y1, x:x1])
 
     with ThreadPoolExecutor(max(1, threads)) as pool:
         list(pool.map(tile, [(y, x) for y in range(top, bottom, TILE) for x in range(left, right, TILE)]))
