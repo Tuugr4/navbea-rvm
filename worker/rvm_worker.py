@@ -24,6 +24,8 @@ MAGIC = b"NVF1"
 VERSION = 1
 HEADER = struct.Struct(">4sHHIQQIIIHH16sI")
 DETAIL_START_LIMIT = 8.0  # Seconds: no further detail crop starts after this on slower computers.
+LIVE_SLOW_MS = 45.0  # Live masks slower than this on the CPU move to a smaller working size.
+LIVE_FAST_EDGE, LIVE_FAST_RATIO = 768, 0.5
 TYPE_FRAME = 1
 TYPE_RESET = 5  # Private supervisor/worker control; never published to clients.
 CODEC_MJPEG = 1
@@ -317,6 +319,8 @@ class OnnxRvmEngine:
         self.foreground_jpeg = None
         self.rec = [np.zeros((1, 1, 1, 1), dtype=self.tensor_dtype) for _ in range(4)]
         self.rec_initialized = False
+        self.live_times: list[float] | None = []  # None once the working size is decided
+        self.live_fast = False
 
     def reset(self):
         self.rec = [self.np.zeros((1, 1, 1, 1), dtype=self.tensor_dtype) for _ in range(4)]
@@ -425,15 +429,38 @@ class OnnxRvmEngine:
     def _types(self, session):
         return self.native_input_types if session is self.native_session else self.input_types
 
-    def _run(self, session, src, rec, ratio=None):
+    def _run(self, session, src, rec, ratio=None, live: bool = False):
         feeds = self._feeds(src, rec, self.downsample_ratio if ratio is None else ratio, self._types(session))
-        if ratio is None:
+        if ratio is None or live:
             # Live subscribers consume alpha only. Do not fetch the full RGB
             # foreground output until a native still actually needs it.
             return [None, *session.run(["pha", "r1o", "r2o", "r3o", "r4o"], feeds, self.run_options)]
         # Still recurrence is discarded, and the photo's colours come from the
         # camera pixels (estimate_foreground), so RVM's own foreground is not run.
         return [None, *session.run(["pha"], feeds, self.run_options)]
+
+    def _live_frame(self, image):
+        """The frame the live model works on: smaller on computers that cannot keep up."""
+        edge = max(image.size)
+        if not self.live_fast or edge <= LIVE_FAST_EDGE:
+            return image, None
+        size = tuple(max(1, round(side * LIVE_FAST_EDGE / edge)) for side in image.size)
+        return image.resize(size, self.Image.Resampling.BILINEAR), self.np.asarray([LIVE_FAST_RATIO], dtype=self.np.float32)
+
+    def _watch_live_speed(self, milliseconds: float, width: int, height: int):
+        """Decide once, from the first live frames, whether this processor needs the smaller working size."""
+        if self.live_times is None or self.primary_provider != "CPUExecutionProvider" or max(width, height) <= LIVE_FAST_EDGE:
+            return
+        self.live_times.append(milliseconds)
+        if len(self.live_times) < 14:
+            return
+        median = sorted(self.live_times[4:])[5]  # the first frames also load memory
+        self.live_times = None
+        if median > LIVE_SLOW_MS:
+            self.live_fast = True
+            size = [max(1, round(side * LIVE_FAST_EDGE / max(width, height))) for side in (width, height)]
+            self.rec = fit_state(self.np, self.rec, *(int(side * LIVE_FAST_RATIO) for side in size))
+            print(json.dumps({"event": "live-size", "edge": LIVE_FAST_EDGE, "medianMs": round(median, 1)}), file=sys.stderr, flush=True)
 
     def _bytes(self, values):
         # ORT owns these independent output arrays. They are no longer consumed
@@ -599,7 +626,9 @@ class OnnxRvmEngine:
                 elif not native_edges: alpha = self._whole(session, rgb, ratio, rec=rec, limit=False)[0]
             return self._still_result(rgb, alpha, started)
         else:
-            src = self._tensor(rgb)
+            started = time.perf_counter()
+            frame, ratio = self._live_frame(self.Image.fromarray(rgb)) if self.live_fast else (None, None)
+            src = self._tensor(rgb if ratio is None else self.np.asarray(frame))
             try:
                 # DirectML cannot expand the conventional 1x1 placeholder
                 # recurrence used by the ONNX export. Seed the correctly sized
@@ -608,7 +637,7 @@ class OnnxRvmEngine:
                 if self.primary_provider == "DmlExecutionProvider" and not self.rec_initialized:
                     outputs = self._run(self._cpu(), src, self.rec)
                 else:
-                    outputs = self._run(self.session, src, self.rec)
+                    outputs = self._run(self.session, src, self.rec, ratio, live=True)
             except Exception:
                 if self.primary_provider != "DmlExecutionProvider":
                     raise
@@ -621,7 +650,11 @@ class OnnxRvmEngine:
                 outputs = self._run(self.session, src, self.rec)
             self.rec = list(outputs[2:6])
             self.rec_initialized = True
-        return self._bytes(outputs[1][0, 0]).tobytes(), width, height
+        alpha = self._bytes(outputs[1][0, 0])
+        if ratio is not None:
+            alpha = self.np.asarray(self.Image.fromarray(alpha).resize((width, height), self.Image.Resampling.BILINEAR))
+        self._watch_live_speed((time.perf_counter() - started) * 1000, width, height)
+        return alpha.tobytes(), width, height
 
 
 class FixtureEngine:
