@@ -403,7 +403,7 @@ class OnnxRvmEngine:
         self.np.rint(values, out=values)
         return values.astype(self.np.uint8)
 
-    def _still_alpha(self, job, width: int, height: int, started: float):
+    def _still_alpha(self, job, rgb, started: float):
         """Native alpha from the still model, or None to keep RVM's result."""
         engine = self.still_engine
         report = {"model": engine.name, "provider": engine.provider, "deadlineMs": self.still_deadline_ms, "used": "rvm"}
@@ -420,7 +420,7 @@ class OnnxRvmEngine:
             report.update(fallback="error", error=job.error)
             return None
         try:
-            alpha = engine.alpha(job, width, height)
+            alpha = engine.alpha(job, rgb.shape[1], rgb.shape[0], rgb)
         except Exception as error:
             report.update(fallback="error", error=str(error)[:300])
             return None
@@ -518,7 +518,7 @@ class OnnxRvmEngine:
             if self.native_model_name is not None:
                 self.last_still = {"model": self.native_model_name, "provider": session.get_providers()[0], "used": self.native_model_name, "totalMs": round((time.perf_counter() - started) * 1000)}
             if self.still_engine is not None:
-                alpha = self._still_alpha(job, width, height, started)
+                alpha = self._still_alpha(job, rgb, started)
                 if alpha is not None:
                     outputs = None
                     return self._still_result(rgb, alpha, started)
@@ -675,7 +675,7 @@ def check_still_model(model_path: Path, device_mode: str, threads: int) -> int:
     job.done.wait()
     if job.error:
         raise RuntimeError(job.error)
-    alpha = engine.alpha(job, width, height)
+    alpha = engine.alpha(job, width, height, rgb)
     if alpha.shape != (height, width):
         raise RuntimeError("Still model returned an invalid alpha size")
     foreground = estimate_foreground(np, Image, rgb, alpha)

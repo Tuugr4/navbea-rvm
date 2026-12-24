@@ -39,6 +39,47 @@ def box_mean(np, values, radius: int):
     return values
 
 
+def refine_edges(np, Image, rgb, alpha, edge: int = 1536):
+    """Sharpen an enlarged matte along the photo's own hair and cloth edges.
+
+    A still model answers at about 1024 px, so its alpha is up to six times
+    smaller than the photo. A colour guided filter relates alpha to the photo's
+    colour in tiny neighbourhoods at a bounded size and applies that relation to
+    the native pixels. Only the soft band changes.
+    """
+    height, width = alpha.shape
+    band = (alpha > 3) & (alpha < 252)
+    if not band.any():
+        return alpha
+    scale = min(1.0, edge / max(width, height))
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    guide = np.asarray(Image.fromarray(rgb).resize(size, Image.Resampling.BOX), dtype=np.float32) / 255
+    small = np.asarray(Image.fromarray(alpha).resize(size, Image.Resampling.BOX), dtype=np.float32) / 255
+    mean, mean_alpha = box_mean(np, guide, 1), box_mean(np, small, 1)
+    cross = box_mean(np, guide * small[..., None], 1) - mean * mean_alpha[..., None]
+    near = box_mean(np, ((small > .01) & (small < .99)).astype(np.float32), 3) > 0
+    count = int(near.sum())
+    if not count:
+        return alpha
+    covariance = np.empty((count, 3, 3), dtype=np.float32)
+    for i in range(3):
+        for j in range(i, 3):
+            covariance[:, i, j] = covariance[:, j, i] = (box_mean(np, guide[..., i] * guide[..., j], 1) - mean[..., i] * mean[..., j])[near]
+    covariance += np.eye(3, dtype=np.float32) * 1e-5
+    slope = np.zeros((*small.shape, 3), dtype=np.float32)
+    slope[near] = np.linalg.solve(covariance, cross[near][..., None])[..., 0]
+    offset = box_mean(np, mean_alpha - (slope * mean).sum(axis=2), 1)
+    slope = box_mean(np, slope, 1)
+    ys, xs = np.nonzero(band)
+    value = np.asarray(Image.fromarray(offset).resize((width, height), Image.Resampling.BILINEAR))[ys, xs].copy()
+    for channel in range(3):
+        plane = np.asarray(Image.fromarray(slope[..., channel]).resize((width, height), Image.Resampling.BILINEAR))
+        value += plane[ys, xs] * (rgb[ys, xs, channel].astype(np.float32) / 255)
+    output = alpha.copy()
+    output[ys, xs] = np.rint(np.clip(value, 0, 1) * 255).astype(np.uint8)
+    return output
+
+
 def blur_fusion(np, image, foreground, background, alpha, radius: int):
     """One pass of Forte & Pitie's approximate fast foreground colour estimation."""
     a = alpha[..., None]
@@ -204,9 +245,10 @@ class StillMatteEngine:
             self.busy = False
             job.done.set()
 
-    def alpha(self, job: StillJob, width: int, height: int):
+    def alpha(self, job: StillJob, width: int, height: int, rgb=None):
         np = self.np
         logits = np.asarray(job.result, dtype=np.float32).reshape(job.result.shape[-2:])
         probability = 1.0 / (1.0 + np.exp(-logits))
         small = np.rint(np.clip(probability, 0, 1) * 255.0).astype(np.uint8)
-        return np.asarray(self.Image.fromarray(small).resize((width, height), self.Image.Resampling.BICUBIC))
+        enlarged = np.asarray(self.Image.fromarray(small).resize((width, height), self.Image.Resampling.BICUBIC))
+        return enlarged if rgb is None else refine_edges(np, self.Image, rgb, enlarged)
