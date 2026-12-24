@@ -338,8 +338,9 @@ class OnnxRvmEngine:
             # Live subscribers consume alpha only. Do not fetch the full RGB
             # foreground output until a native still actually needs it.
             return [None, *session.run(["pha", "r1o", "r2o", "r3o", "r4o"], feeds, self.run_options)]
-        # Still recurrence is discarded. Fetch only the two native outputs.
-        return session.run(["fgr", "pha"], feeds, self.run_options)
+        # Still recurrence is discarded, and the photo's colours come from the
+        # camera pixels (estimate_foreground), so RVM's own foreground is not run.
+        return [None, *session.run(["pha"], feeds, self.run_options)]
 
     def _bytes(self, values):
         # ORT owns these independent output arrays. They are no longer consumed
@@ -375,6 +376,22 @@ class OnnxRvmEngine:
             return None
         report.update(used=engine.name, inferenceMs=job.inference_ms)
         return alpha
+
+    def _still_result(self, rgb, alpha, started: float) -> tuple[bytes, int, int]:
+        """The photo's alpha, with the old background's colour removed from hair and edges."""
+        try:
+            foreground = estimate_foreground(self.np, self.Image, rgb, alpha)
+        except Exception as error:
+            # Keep the mask with the camera's own colours.
+            foreground = rgb
+            print(json.dumps({"event": "still-foreground-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
+            if self.last_still is not None: self.last_still["foreground"] = f"camera ({str(error)[:120]})"
+        encoded = io.BytesIO()
+        self.Image.fromarray(foreground).save(encoded, "JPEG", quality=97, subsampling=0)
+        self.foreground_jpeg = encoded.getvalue()
+        if self.last_still is not None: self.last_still["totalMs"] = round((time.perf_counter() - started) * 1000)
+        height, width = alpha.shape
+        return alpha.tobytes(), width, height
 
     def process(self, payload: bytes, native: bool = False) -> tuple[bytes, int, int]:
         image = self.Image.open(io.BytesIO(payload)).convert("RGB")
@@ -419,24 +436,10 @@ class OnnxRvmEngine:
                 alpha = self._still_alpha(job, width, height, started)
                 if alpha is not None:
                     outputs = None
-                    try:
-                        foreground = estimate_foreground(self.np, self.Image, rgb, alpha)
-                    except Exception as error:
-                        # RVM's foreground is already released; keep the model's
-                        # alpha with the camera's own colours.
-                        foreground = rgb
-                        self.last_still["foreground"] = f"camera ({str(error)[:120]})"
-                    encoded = io.BytesIO()
-                    self.Image.fromarray(foreground).save(encoded, "JPEG", quality=97, subsampling=0)
-                    self.foreground_jpeg = encoded.getvalue()
-                    self.last_still["totalMs"] = round((time.perf_counter() - started) * 1000)
-                    return alpha.tobytes(), width, height
-            del rgb
-            foreground = self._bytes(outputs[0][0].transpose(1, 2, 0))
-            outputs[0] = None
-            encoded = io.BytesIO()
-            self.Image.fromarray(foreground).save(encoded, "JPEG", quality=97, subsampling=0)
-            self.foreground_jpeg = encoded.getvalue()
+                    return self._still_result(rgb, alpha, started)
+            alpha = self._bytes(outputs[1][0, 0])
+            outputs = None
+            return self._still_result(rgb, alpha, started)
         else:
             try:
                 # DirectML cannot expand the conventional 1x1 placeholder
