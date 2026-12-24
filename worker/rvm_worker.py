@@ -528,7 +528,7 @@ def serve(engine, input_stream=None, output_stream=None, selector=None) -> int:
             engine.last_still = None
         if metadata is not None:
             if support is not None:
-                mask = selector.filter_alpha(mask, width, height, support)
+                mask = selector.filter_alpha(mask, width, height, support, selector.blocked)
             meta = json.dumps(metadata, separators=(",", ":")).encode()
             write_frame(output_stream, frame, (struct.pack(">II", len(meta), len(mask)), meta, mask, foreground or b""), width, height, 6)
         elif native_still and frame["flags"] & 2 and foreground:

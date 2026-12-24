@@ -24,6 +24,38 @@ def overlap(a, b):
     return float(intersection / max(1e-8, np.prod(a[2:] - a[:2]) + np.prod(b[2:] - b[:2]) - intersection))
 
 
+def dilate(values, size=3):
+    return np.asarray(Image.fromarray(values.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(size))) > 0
+
+
+def grow_support(support, blocked, alpha):
+    """Extend the kept people's coarse support over the matte that is attached to them.
+
+    The instance mask is about 20 photo pixels per cell and can miss a shoe, a
+    hand or a hem that the matte cut out correctly. The kept people and the
+    removed ones grow over the matte together, one cell per step, so a limb goes
+    to whoever it is closest to and nobody grows into a removed person's mask.
+    Growth stays within a fraction of the group's height; detached residue is
+    never reached.
+    """
+    base = np.asarray(support); kept = base > 127
+    rows = np.flatnonzero(kept.any(axis=1))
+    if not len(rows): return support
+    h, w = kept.shape
+    small = np.asarray(Image.fromarray(alpha).resize((w, h), Image.Resampling.BOX)) > 40
+    other = blocked & ~kept; free = small & ~kept & ~other
+    start = kept
+    for _ in range(max(4, round((rows[-1] - rows[0] + 1) * .08))):
+        mine = dilate(kept) & free
+        theirs = dilate(other) & free & ~mine
+        if not mine.any(): break
+        kept = kept | mine; other = other | theirs; free = free & ~mine & ~theirs
+    if np.array_equal(kept, start): return support
+    soft = np.asarray(Image.fromarray(dilate(kept & ~start, 5).astype(np.uint8) * 255).filter(ImageFilter.GaussianBlur(.6)))
+    values = np.maximum(base, soft); values[other] = np.minimum(values, base)[other]
+    return Image.fromarray(values)
+
+
 class PersonDetector:
     def __init__(self, model, threads=2):
         import onnxruntime as ort
@@ -206,7 +238,7 @@ class SubjectSelector:
     def reset(self):
         self.policy = None; self.tracks = {}; self.guests = []; self.next_id = 1; self.selected = []
         self.lock_id = None; self.stable_since = None; self.last_at = 0; self.last_source = None
-        self.lost = False; self.lock_density = {}
+        self.lost = False; self.lock_density = {}; self.blocked = None
         self.state = {"ready": False, "reason": "select", "count": 0, "locked": False}
 
     def configure(self, policy):
@@ -298,6 +330,12 @@ class SubjectSelector:
             values = np.array(support); values[excluded] = 0; support = Image.fromarray(values)
         return support
 
+    @staticmethod
+    def removed(kept, others):
+        """Cells of everyone cut out of the photo; a kept person's own mask always wins."""
+        union = np.logical_or.reduce([p["mask"] for p in kept])
+        return np.logical_or.reduce([p["mask"] for p in others]) & ~union if others else np.zeros_like(union)
+
     def was_guest(self, person):
         return any(self.cost(guest, person) < .67 for guest in self.guests)
 
@@ -331,6 +369,7 @@ class SubjectSelector:
         # A native still is never blocked by scoring: with nobody found the
         # RVM matte is kept whole rather than cancelling the capture.
         support = self.score_support(kept, dropped, scene) if kept else None
+        self.blocked = self.removed(kept, dropped) if kept else None
         metadata = {**self.state, "verifiedNative": native, "count": len(kept), "threshold": threshold, "scores": scores, "selectionApplied": support is not None}
         return support, metadata
 
@@ -392,11 +431,13 @@ class SubjectSelector:
             self.state = {"ready": ready, "reason": reason or ("ready" if ready else "stabilizing"), "count": len(targets), "locked": bool(self.lock_id), "lockId": self.lock_id, "mode": self.policy["mode"]}
         else:
             if reason: raise SubjectBlocked("SUBJECT_" + reason.upper())
+        self.blocked = None
         if not targets or self.lost or ambiguous:
             support = Image.new("L", (256, max(1, round(image.height * 256 / image.width))))
         else:
             union = np.logical_or.reduce([p["mask"] for p in targets])
             support = Image.fromarray(union.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(.6))
+            self.blocked = self.removed(targets, outsiders)
             if outsiders:
                 # Where both masks overlap the pixel belongs to the target, who stands in front.
                 excluded = np.logical_or.reduce([p["mask"] for p in outsiders]) & ~union
@@ -405,8 +446,9 @@ class SubjectSelector:
         return support, metadata
 
     @staticmethod
-    def filter_alpha(mask, width, height, support):
+    def filter_alpha(mask, width, height, support, blocked=None):
         alpha = np.frombuffer(mask, dtype=np.uint8).reshape(height, width)
+        if blocked is not None: support = grow_support(support, blocked, alpha)
         gate = np.asarray(support.resize((width, height), Image.Resampling.BILINEAR))
         # uint16 keeps multiplication exact without a full float native tensor.
         result = np.empty_like(alpha)
