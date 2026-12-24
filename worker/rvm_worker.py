@@ -23,6 +23,7 @@ from still_matte import StillMatteEngine, emit, estimate_foreground  # noqa: E40
 MAGIC = b"NVF1"
 VERSION = 1
 HEADER = struct.Struct(">4sHHIQQIIIHH16sI")
+DETAIL_START_LIMIT = 8.0  # Seconds: no further detail crop starts after this on slower computers.
 TYPE_FRAME = 1
 TYPE_RESET = 5  # Private supervisor/worker control; never published to clients.
 CODEC_MJPEG = 1
@@ -131,6 +132,54 @@ def write_frame(stream, frame, payload: bytes, width: int, height: int, codec=CO
     stream.flush()
 
 
+def uncertain_band(np, Image, alpha):
+    """Pixels on or near a soft edge (within about 1% of the photo's long side)."""
+    from PIL import ImageFilter
+    height, width = alpha.shape
+    size = (max(1, round(width * 512 / max(width, height))), max(1, round(height * 512 / max(width, height))))
+    soft = Image.fromarray(((alpha > 5) & (alpha < 250)).astype(np.uint8) * 255).resize(size, Image.Resampling.BOX).point(lambda v: 255 if v > 4 else 0)
+    return np.asarray(soft.filter(ImageFilter.MaxFilter(9)).resize((width, height), Image.Resampling.NEAREST)) > 0
+
+
+def keep_solid(np, Image, alpha, detailed):
+    """Undo removals thicker than an edge correction, such as glasses or a hat the crop took for background."""
+    from PIL import ImageFilter
+    height, width = alpha.shape
+    size = (max(1, round(width * 1024 / max(width, height))), max(1, round(height * 1024 / max(width, height))))
+    removed = Image.fromarray(np.where((alpha > 200) & (detailed < alpha // 2 + 40), 255, 0).astype(np.uint8)).resize(size, Image.Resampling.BOX).point(lambda v: 255 if v > 127 else 0)
+    core = removed.filter(ImageFilter.MinFilter(5))
+    if core.getbbox() is None:
+        return detailed
+    restore = core.filter(ImageFilter.MaxFilter(13)).filter(ImageFilter.GaussianBlur(2)).resize((width, height), Image.Resampling.BILINEAR)
+    weight = np.asarray(restore, dtype=np.float32) / 255
+    return np.maximum(detailed, np.rint(detailed * (1 - weight) + alpha * weight)).astype(np.uint8)
+
+
+def detail_tiles(np, Image, alpha, ratio: float, edge: int, limit: float):
+    """Crops for the second pass, most valuable first: heads and shoulders, then legs and feet.
+
+    Each half is split into up to three crops until they add resolution; a half
+    that cannot (the group fills the whole photo) is left out.
+    """
+    height, width = alpha.shape
+    small = np.asarray(Image.fromarray(alpha).resize((max(1, width // 16), max(1, height // 16)), Image.Resampling.BOX)) > 60
+    rows, cols = np.flatnonzero(small.sum(axis=1) > 1), np.flatnonzero(small.sum(axis=0) > 1)
+    if not len(rows) or not len(cols):
+        return []
+    top, bottom, left, right = (int(v) for v in (rows[0] * 16, (rows[-1] + 1) * 16, cols[0] * 16, (cols[-1] + 1) * 16))
+    pad = round((bottom - top) * .06); middle = top + round((bottom - top) * .42)
+    x0, x1 = max(0, left - pad), min(width, right + pad)
+    tiles = []
+    for y0, y1, gain in ((max(0, top - pad), min(height, middle + pad), 1.3), (max(0, middle - pad), min(height, bottom + pad), 1.2)):
+        for count in (1, 2, 3):
+            overlap = round((y1 - y0) * .2) if count > 1 else 0
+            step = (x1 - x0 + overlap * (count - 1)) / count
+            if min(limit, edge / max(step, y1 - y0)) >= ratio * gain:
+                tiles += [(a, y0, min(x1, a + round(step)), y1) for a in (round(x0 + i * (step - overlap)) for i in range(count))]
+                break
+    return tiles
+
+
 class RvmEngine:
     def __init__(self, model_path: Path, device_mode: str = "auto", downsample_ratio: float = 0.5):
         import numpy as np
@@ -235,6 +284,7 @@ class OnnxRvmEngine:
         self.still_warmup = still_warmup
         self.still_engine = None
         self.still_deadline_ms = 5000
+        self.still_detail = True
         self.last_still = None
         self.foreground_jpeg = None
         self.rec = [np.zeros((1, 1, 1, 1), dtype=self.tensor_dtype) for _ in range(4)]
@@ -377,6 +427,41 @@ class OnnxRvmEngine:
         report.update(used=engine.name, inferenceMs=job.inference_ms)
         return alpha
 
+    def _detail(self, session, rgb, alpha, ratio: float, started: float):
+        """Matte the people again in larger-scale crops and keep that hair and limb detail.
+
+        The full-frame pass sees the photo at still_max_edge, where hair and the
+        gaps between legs are a few pixels wide. Only the uncertain band of the first alpha changes, so a crop
+        that misjudges the body it cannot see never adds or removes solid areas.
+        """
+        np = self.np
+        height, width = alpha.shape
+        tiles = detail_tiles(np, self.Image, alpha, ratio, self.still_max_edge or 1024, float(self.still_ratio[0]))
+        if not tiles:
+            return alpha
+        try:
+            total = np.zeros((height, width), dtype=np.float32); weights = np.zeros_like(total)
+            for x0, y0, x1, y1 in tiles:
+                if time.perf_counter() - started > DETAIL_START_LIMIT:
+                    break
+                crop = rgb[y0:y1, x0:x1]
+                src = np.ascontiguousarray(crop.transpose(2, 0, 1)[None]).astype(self.tensor_dtype)
+                src *= 1.0 / 255.0
+                scale = np.asarray([min(float(self.still_ratio[0]), (self.still_max_edge or 1024) / max(x1 - x0, y1 - y0))], dtype=np.float32)
+                values = self._run(session, src, self._warm_still(session, np.ascontiguousarray(crop), scale), scale)[1][0, 0].astype(np.float32)
+                # Fade towards the edges that cut through people; photo edges stay whole.
+                fade = max(16, (y1 - y0) // 10)
+                ramp = lambda n, low, high: np.minimum(np.minimum((np.arange(n) + 1) / fade, 1) if low else 1, np.minimum((n - np.arange(n)) / fade, 1) if high else 1) * np.ones(n)
+                weight = (ramp(y1 - y0, y0 > 0, y1 < height)[:, None] * ramp(x1 - x0, x0 > 0, x1 < width)[None]).astype(np.float32)
+                total[y0:y1, x0:x1] += np.clip(values, 0, 1) * 255 * weight; weights[y0:y1, x0:x1] += weight
+        except Exception as error:
+            print(json.dumps({"event": "still-detail-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
+            return alpha
+        blend = np.minimum(weights, 1)
+        detailed = total / np.maximum(weights, 1e-6) * blend + alpha * (1 - blend)
+        detailed = np.where(uncertain_band(np, self.Image, alpha), np.rint(detailed), alpha).astype(np.uint8)
+        return keep_solid(np, self.Image, alpha, detailed)
+
     def _still_result(self, rgb, alpha, started: float) -> tuple[bytes, int, int]:
         """The photo's alpha, with the old background's colour removed from hair and edges."""
         try:
@@ -439,6 +524,7 @@ class OnnxRvmEngine:
                     return self._still_result(rgb, alpha, started)
             alpha = self._bytes(outputs[1][0, 0])
             outputs = None
+            if self.still_detail: alpha = self._detail(session, rgb, alpha, float(ratio[0]), started)
             return self._still_result(rgb, alpha, started)
         else:
             try:
@@ -656,6 +742,7 @@ def main() -> int:
     parser.add_argument("--still-model", default="")
     parser.add_argument("--still-rvm-model", default="")
     parser.add_argument("--native-device", choices=("cpu", "auto"), default="cpu")
+    parser.add_argument("--still-detail", type=int, choices=(0, 1), default=1, help="second, larger-scale pass over the people")
     parser.add_argument("--still-device", choices=("auto", "cuda", "directml", "cpu"), default="auto")
     parser.add_argument("--still-deadline-ms", type=int, default=5000)
     parser.add_argument("--check-still-model", action="store_true")
@@ -680,6 +767,7 @@ def main() -> int:
         return check_still_model(Path(args.still_model).resolve(), args.still_device, args.threads)
     model_path = Path(args.model).resolve()
     engine = FixtureEngine() if args.fixture else OnnxRvmEngine(model_path, args.device, args.downsample_ratio, args.still_ratio, args.threads, args.still_max_edge, args.still_threads, args.still_warmup, Path(args.still_rvm_model).resolve() if args.still_rvm_model else None, args.native_device) if model_path.suffix.lower() == ".onnx" else RvmEngine(model_path, args.device, args.downsample_ratio)
+    if isinstance(engine, OnnxRvmEngine): engine.still_detail = bool(args.still_detail)
     if not args.fixture:
         from PIL import Image
         sample = io.BytesIO()
