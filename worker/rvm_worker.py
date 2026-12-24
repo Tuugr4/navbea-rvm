@@ -151,8 +151,36 @@ def keep_solid(np, Image, alpha, detailed):
     if core.getbbox() is None:
         return detailed
     restore = core.filter(ImageFilter.MaxFilter(13)).filter(ImageFilter.GaussianBlur(2)).resize((width, height), Image.Resampling.BILINEAR)
-    weight = np.asarray(restore, dtype=np.float32) / 255
-    return np.maximum(detailed, np.rint(detailed * (1 - weight) + alpha * weight)).astype(np.uint8)
+    left, top, right, bottom = restore.getbbox()
+    area = (slice(top, bottom), slice(left, right))
+    weight = np.asarray(restore.crop((left, top, right, bottom)), dtype=np.float32) / 255
+    part = detailed[area]
+    detailed[area] = np.maximum(part, np.rint(part * (1 - weight) + alpha[area] * weight)).astype(np.uint8)
+    return detailed
+
+
+def state_shapes(width: int, height: int) -> list[tuple[int, int]]:
+    """Height and width of RVM's four recurrent maps for one encoder input size."""
+    shapes = []
+    for _ in range(4):
+        width, height = (width + 1) // 2, (height + 1) // 2
+        shapes.append((height, width))
+    return shapes
+
+
+def fit_state(np, rec, width: int, height: int, box=(0.0, 0.0, 1.0, 1.0)):
+    """Resample a recurrent state, or the part of it inside ``box``, for another encoder input size."""
+    def axis(count, length, low, high):
+        at = np.clip((low + (np.arange(count) + .5) / count * (high - low)) * length - .5, 0, length - 1)
+        first = np.minimum(at.astype(np.int64), max(length - 2, 0))
+        return first, np.minimum(first + 1, length - 1), (at - first).astype(np.float32)
+    fitted = []
+    for value, (rows, cols) in zip(rec, state_shapes(width, height)):
+        top, bottom, down = axis(rows, value.shape[2], box[1], box[3])
+        left, right, along = axis(cols, value.shape[3], box[0], box[2])
+        lines = value[:, :, top] * (1 - down)[:, None] + value[:, :, bottom] * down[:, None]
+        fitted.append(np.ascontiguousarray(lines[..., left] * (1 - along) + lines[..., right] * along).astype(value.dtype))
+    return fitted
 
 
 def detail_tiles(np, Image, alpha, ratio: float, edge: int, limit: float):
@@ -348,26 +376,41 @@ class OnnxRvmEngine:
                 feeds[name] = value.astype(dtype, copy=False)
         return feeds
 
-    def _warm_still(self, session, rgb, ratio):
+    def _tensor(self, rgb):
+        height, width = rgb.shape[:2]
+        src = self.np.empty((1, 3, height, width), dtype=self.tensor_dtype)
+        src[0] = rgb.transpose(2, 0, 1)
+        src *= 1.0 / 255.0
+        return src
+
+    def _warm_still(self, session, rgb, ratio, state=None):
         """Recurrent state for a native still: the photo at the encoder's working
-        size, run at ratio 1 so the state matches the full-resolution pass."""
+        size, run at ratio 1 so the state matches the full-resolution pass.
+
+        The first passes only have to find the people, so they run at half that
+        size, a quarter of the work. A crop starts from the whole photo's ``state``
+        instead and needs a single pass."""
         rec = [self.np.zeros((1, 1, 1, 1), dtype=self.tensor_dtype) for _ in range(4)]
         if not self.still_warmup and self.native_seed is None:
             return rec
         height, width = rgb.shape[:2]
         size = (max(1, int(width * float(ratio[0]))), max(1, int(height * float(ratio[0]))))
-        small = self.np.asarray(self.Image.fromarray(rgb).resize(size, self.Image.Resampling.BILINEAR))
-        src = self.np.empty((1, 3, size[1], size[0]), dtype=self.tensor_dtype)
-        src[0] = small.transpose(2, 0, 1)
-        src *= 1.0 / 255.0
+        image = self.Image.fromarray(rgb).resize(size, self.Image.Resampling.BILINEAR)
         one = self.np.asarray([1.0], dtype=self.np.float32)
-        steps = self.still_warmup
+        names = ["r1o", "r2o", "r3o", "r4o"]
+        if state is not None:
+            return session.run(names, self._feeds(self._tensor(self.np.asarray(image)), state, one, self._types(session)), self.run_options)
+        early = self.still_warmup - 1
+        half = (max(1, size[0] // 2), max(1, size[1] // 2)) if early > 0 and min(size) >= 256 else size
+        src = self._tensor(self.np.asarray(image.resize(half, self.Image.Resampling.BILINEAR) if half != size else image))
         if self.native_seed is not None and session is self.native_session:
-            rec = self.native_seed.run(["r1o", "r2o", "r3o", "r4o"], self._feeds(src, rec, one, self.native_input_types), self.run_options)
-            steps -= 1
-        for _ in range(steps):
-            rec = session.run(["r1o", "r2o", "r3o", "r4o"], self._feeds(src, rec, one, self._types(session)), self.run_options)
-        return rec
+            rec = self.native_seed.run(names, self._feeds(src, rec, one, self.native_input_types), self.run_options)
+            early -= 1
+        for _ in range(early):
+            rec = session.run(names, self._feeds(src, rec, one, self._types(session)), self.run_options)
+        if half != size:
+            rec, src = fit_state(self.np, rec, *size), self._tensor(self.np.asarray(image))
+        return session.run(names, self._feeds(src, rec, one, self._types(session)), self.run_options)
 
     def _native_on_cpu(self, error):
         """A GPU photo pass failed: this and every later photo run on the CPU."""
@@ -427,7 +470,27 @@ class OnnxRvmEngine:
         report.update(used=engine.name, inferenceMs=job.inference_ms)
         return alpha
 
-    def _detail(self, session, rgb, alpha, ratio: float, started: float):
+    def _whole(self, session, rgb, ratio, warm: bool = True, rec=None, limit: bool = True):
+        """Alpha of the whole photo and the recurrent state it used.
+
+        The encoder works at ``ratio`` either way. With ``limit`` the edge refiner
+        runs at twice that size instead of on every camera pixel: the detail crops
+        redraw the edges at native size right after.
+        """
+        height, width = rgb.shape[:2]
+        scale = min(1.0, 2 * float(ratio[0])) if limit else 1.0
+        if scale > .75: scale = 1.0
+        if rec is None:
+            rec = self._warm_still(session, rgb, ratio) if warm else [self.np.zeros((1, 1, 1, 1), dtype=self.tensor_dtype) for _ in range(4)]
+        if scale == 1.0:
+            return self._bytes(self._run(session, self._tensor(rgb), rec, ratio)[1][0, 0]), rec, True
+        # The encoder input must keep the size the state was made for.
+        size = (2 * int(width * float(ratio[0])), 2 * int(height * float(ratio[0])))
+        small = self.np.asarray(self.Image.fromarray(rgb).resize(size, self.Image.Resampling.BILINEAR))
+        alpha = self._bytes(self._run(session, self._tensor(small), rec, self.np.asarray([.5], dtype=self.np.float32))[1][0, 0])
+        return self.np.asarray(self.Image.fromarray(alpha).resize((width, height), self.Image.Resampling.BILINEAR)), rec, False
+
+    def _detail(self, session, rgb, alpha, ratio: float, started: float, state=None):
         """Matte the people again in larger-scale crops and keep that hair and limb detail.
 
         The full-frame pass sees the photo at still_max_edge, where hair and the
@@ -438,28 +501,32 @@ class OnnxRvmEngine:
         height, width = alpha.shape
         tiles = detail_tiles(np, self.Image, alpha, ratio, self.still_max_edge or 1024, float(self.still_ratio[0]))
         if not tiles:
-            return alpha
+            return None
         try:
-            total = np.zeros((height, width), dtype=np.float32); weights = np.zeros_like(total)
+            left, top, right, bottom = (pick(tile[i] for tile in tiles) for i, pick in enumerate((min, min, max, max)))
+            total = np.zeros((bottom - top, right - left), dtype=np.float32); weights = np.zeros_like(total)
             for x0, y0, x1, y1 in tiles:
                 if time.perf_counter() - started > DETAIL_START_LIMIT:
                     break
                 crop = rgb[y0:y1, x0:x1]
-                src = np.ascontiguousarray(crop.transpose(2, 0, 1)[None]).astype(self.tensor_dtype)
-                src *= 1.0 / 255.0
                 scale = np.asarray([min(float(self.still_ratio[0]), (self.still_max_edge or 1024) / max(x1 - x0, y1 - y0))], dtype=np.float32)
-                values = self._run(session, src, self._warm_still(session, np.ascontiguousarray(crop), scale), scale)[1][0, 0].astype(np.float32)
+                part = fit_state(np, state, max(1, int((x1 - x0) * float(scale[0]))), max(1, int((y1 - y0) * float(scale[0]))), (x0 / width, y0 / height, x1 / width, y1 / height)) if state is not None and self.still_warmup else None
+                values = self._run(session, self._tensor(crop), self._warm_still(session, np.ascontiguousarray(crop), scale, part), scale)[1][0, 0].astype(np.float32)
                 # Fade towards the edges that cut through people; photo edges stay whole.
                 fade = max(16, (y1 - y0) // 10)
                 ramp = lambda n, low, high: np.minimum(np.minimum((np.arange(n) + 1) / fade, 1) if low else 1, np.minimum((n - np.arange(n)) / fade, 1) if high else 1) * np.ones(n)
                 weight = (ramp(y1 - y0, y0 > 0, y1 < height)[:, None] * ramp(x1 - x0, x0 > 0, x1 < width)[None]).astype(np.float32)
-                total[y0:y1, x0:x1] += np.clip(values, 0, 1) * 255 * weight; weights[y0:y1, x0:x1] += weight
+                area = (slice(y0 - top, y1 - top), slice(x0 - left, x1 - left))
+                total[area] += np.clip(values, 0, 1) * 255 * weight; weights[area] += weight
         except Exception as error:
             print(json.dumps({"event": "still-detail-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
-            return alpha
-        blend = np.minimum(weights, 1)
-        detailed = total / np.maximum(weights, 1e-6) * blend + alpha * (1 - blend)
-        detailed = np.where(uncertain_band(np, self.Image, alpha), np.rint(detailed), alpha).astype(np.uint8)
+            return None
+        # total holds weighted alpha: where weights add up to less than one, the first alpha fills the rest.
+        area = (slice(top, bottom), slice(left, right)); first = alpha[area]
+        band = uncertain_band(np, self.Image, alpha)[area]
+        weights, values = weights[band], total[band]
+        detailed = alpha.copy()
+        detailed[area][band] = np.rint(values / np.maximum(weights, 1) + first[band] * (1 - np.minimum(weights, 1))).astype(np.uint8)
         return keep_solid(np, self.Image, alpha, detailed)
 
     def _still_result(self, rgb, alpha, started: float) -> tuple[bytes, int, int]:
@@ -492,9 +559,6 @@ class OnnxRvmEngine:
             image = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))), self.Image.Resampling.BILINEAR)
         width, height = image.size
         rgb = self.np.asarray(image)
-        src = self.np.empty((1, 3, height, width), dtype=self.tensor_dtype)
-        src[0] = rgb.transpose(2, 0, 1)
-        src *= 1.0 / 255.0
         image.close()
         self.foreground_jpeg = None
         self.still_rgb = None
@@ -510,31 +574,32 @@ class OnnxRvmEngine:
             except Exception as error:
                 session = self._native_on_cpu(error)
             ratio = self.np.asarray([min(float(self.still_ratio[0]), self.still_max_edge / max(width, height))], dtype=self.np.float32) if self.still_max_edge else self.still_ratio
+            quick = self.still_detail and self.still_engine is None
             try:
-                outputs = self._run(session, src, self._warm_still(session, rgb, ratio), ratio)
+                alpha, rec, native_edges = self._whole(session, rgb, ratio, limit=quick)
             except Exception as error:
                 if self.native_gpu:
                     # The GPU pass failed: this photo is redone on the CPU.
                     session = self._native_on_cpu(error)
-                    outputs = self._run(session, src, self._warm_still(session, rgb, ratio), ratio)
+                    alpha, rec, native_edges = self._whole(session, rgb, ratio, limit=quick)
                 elif not self.still_warmup:
                     raise
                 else:
                     print(json.dumps({"event": "still-warmup-skipped", "error": str(error)[:200]}), file=sys.stderr, flush=True)
-                    outputs = self._run(session, src, [self.np.zeros((1, 1, 1, 1), dtype=self.tensor_dtype) for _ in range(4)], ratio)
-            del src
+                    alpha, rec, native_edges = self._whole(session, rgb, ratio, warm=False, limit=False)
             if self.native_model_name is not None:
                 self.last_still = {"model": self.native_model_name, "provider": session.get_providers()[0], "used": self.native_model_name, "totalMs": round((time.perf_counter() - started) * 1000)}
             if self.still_engine is not None:
-                alpha = self._still_alpha(job, rgb, started)
-                if alpha is not None:
-                    outputs = None
-                    return self._still_result(rgb, alpha, started)
-            alpha = self._bytes(outputs[1][0, 0])
-            outputs = None
-            if self.still_detail: alpha = self._detail(session, rgb, alpha, float(ratio[0]), started)
+                still = self._still_alpha(job, rgb, started)
+                if still is not None:
+                    return self._still_result(rgb, still, started)
+            if self.still_detail:
+                detailed = self._detail(session, rgb, alpha, float(ratio[0]), started, rec if rec[0].shape[2] > 1 else None)
+                if detailed is not None: alpha = detailed
+                elif not native_edges: alpha = self._whole(session, rgb, ratio, rec=rec, limit=False)[0]
             return self._still_result(rgb, alpha, started)
         else:
+            src = self._tensor(rgb)
             try:
                 # DirectML cannot expand the conventional 1x1 placeholder
                 # recurrence used by the ONNX export. Seed the correctly sized

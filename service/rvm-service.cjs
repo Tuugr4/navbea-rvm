@@ -254,7 +254,8 @@ class RvmService {
     this.workerProfile = profile;
     if (this.stopping) return;
     options.threads = profile.threads;
-    options.stillThreads = Number(this.env.RVM_STILL_CPU_THREADS || profile.threads);
+    // The live mask pauses during a photo, so a photo may use every physical core of the budget.
+    options.stillThreads = Number(this.env.RVM_STILL_CPU_THREADS || Math.max(profile.threads, Math.min(profile.budget, profile.cpu.physical)));
     if (!Number.isInteger(options.stillThreads) || options.stillThreads < 1 || options.stillThreads > profile.budget) throw new Error("RVM_STILL_CPU_THREADS must fit the configured CPU budget");
     this.metrics.stillThreads = options.stillThreads;
     this.metrics.threads = profile.threads; this.metrics.threadMode = profile.mode;

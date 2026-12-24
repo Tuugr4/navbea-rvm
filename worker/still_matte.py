@@ -104,7 +104,14 @@ def estimate_foreground(np, Image, rgb, alpha):
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     small = np.asarray(Image.fromarray(rgb).resize(size, Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
     small_alpha = np.asarray(Image.fromarray(alpha).resize(size, Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-    first, _, first_bg = blur_fusion(np, small, small, small, small_alpha, 90)
+    # The first estimate is a very wide average, so a quarter of the size gives the same colours.
+    coarse = (max(1, size[0] // 4), max(1, size[1] // 4))
+    tiny = np.asarray(Image.fromarray(rgb).resize(coarse, Image.Resampling.BILINEAR, reducing_gap=2.0), dtype=np.float32) / 255.0
+    tiny_alpha = np.asarray(Image.fromarray(alpha).resize(coarse, Image.Resampling.BILINEAR, reducing_gap=2.0), dtype=np.float32) / 255.0
+    enlarge = lambda field: np.stack([np.asarray(Image.fromarray(field[..., i]).resize(size, Image.Resampling.BILINEAR)) for i in range(3)], axis=2)
+    _, foreground, background = blur_fusion(np, tiny, tiny, tiny, tiny_alpha, 22)
+    foreground, first_bg = enlarge(foreground), enlarge(background)
+    first = np.clip(foreground + small_alpha[..., None] * (small - small_alpha[..., None] * foreground - (1 - small_alpha[..., None]) * first_bg), 0, 1)
     _, fg_field, bg_field = blur_fusion(np, small, first, first_bg, small_alpha, 6)
     ys, xs = np.nonzero(band)
     sy = np.minimum((ys * size[1]) // height, size[1] - 1)
